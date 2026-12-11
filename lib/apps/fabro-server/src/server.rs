@@ -157,6 +157,7 @@ use crate::worker_control::{
     LocalWorkerControlBus, WORKER_CONTROL_ACK_WAIT, WorkerControlAcks, WorkerControlBus,
     WorkerControlBusError,
 };
+use crate::worker_pool::{DEFAULT_LEASE_TTL, PullWorkerRuntime, WorkerPool};
 use crate::worker_runtime::{LocalWorkerRuntime, WorkerLaunchSpec, WorkerRef, WorkerRuntime};
 use crate::worker_token::{WorkerScopeSet, WorkerTokenKeys, issue_worker_token_with_scopes};
 use crate::{
@@ -855,8 +856,8 @@ impl SlackService {
         }
         routes.sort_by_key(|(route_name, _)| *route_name);
 
-        // A notification is sent once per route and event: the `notification.sent`
-        // record is the memory that survives a restart.
+        // A notification is sent once per route and event: the
+        // `notification.sent` record is the memory that survives a restart.
         let sent = match state
             .stores
             .run_summaries
@@ -1133,6 +1134,9 @@ pub struct AppState {
     /// The steers and interrupts awaiting their worker's answer.
     pub(crate) worker_control_acks: Arc<WorkerControlAcks>,
     pub(crate) worker_runtime: Arc<dyn WorkerRuntime>,
+    /// The worker pool worker agents take runs from, when the server runs
+    /// its workers elsewhere (`FABRO_WORKER_RUNTIME=pull`).
+    pub(crate) worker_pool: Option<Arc<WorkerPool>>,
     /// The Petri runs held open for workers over the API.
     pub(crate) petri_runs: PetriRuns,
     /// The projector of Petri runs: signalled after each committed record.
@@ -2591,8 +2595,8 @@ pub(crate) fn build_app_state(config: AppStateConfig) -> anyhow::Result<Arc<AppS
     let session_events = Arc::new(RunSessionEventStore::new(db_pool.clone()));
     let secret_store = Arc::new(SecretStore::new(db_pool));
     let vault = preloaded_vault;
-    // Read vault secrets needed for synchronous setup before we wrap the vault in
-    // an async lock for the rest of AppState.
+    // Read vault secrets needed for synchronous setup before we wrap the vault
+    // in an async lock for the rest of AppState.
     let daytona_api_key = vault.get(EnvVars::DAYTONA_API_KEY).map(str::to_string);
     let llm_source: Arc<dyn CredentialProvider> = Arc::new(SqlVaultCredentialSource::vault_only(
         Arc::clone(&secret_store),
@@ -2668,14 +2672,21 @@ pub(crate) fn build_app_state(config: AppStateConfig) -> anyhow::Result<Arc<AppS
             Arc::new(LocalWorkerControlBus::new())
         }
     };
+    let worker_pool = pull_worker_pool(&env_lookup);
     let worker_runtime: Arc<dyn WorkerRuntime> = {
+        let default_runtime = || -> Arc<dyn WorkerRuntime> {
+            match &worker_pool {
+                Some(pool) => Arc::new(PullWorkerRuntime::new(Arc::clone(pool))),
+                None => Arc::new(LocalWorkerRuntime::new()),
+            }
+        };
         #[cfg(test)]
         {
-            worker_runtime.unwrap_or_else(|| Arc::new(LocalWorkerRuntime::new()))
+            worker_runtime.unwrap_or_else(default_runtime)
         }
         #[cfg(not(test))]
         {
-            Arc::new(LocalWorkerRuntime::new())
+            default_runtime()
         }
     };
     Ok(Arc::new(AppState {
@@ -2706,6 +2717,7 @@ pub(crate) fn build_app_state(config: AppStateConfig) -> anyhow::Result<Arc<AppS
         worker_control_bus,
         worker_control_acks: Arc::new(WorkerControlAcks::new(WORKER_CONTROL_ACK_WAIT)),
         worker_runtime,
+        worker_pool,
         petri_runs,
         petri_projector,
         stream_follower: Arc::new(stream_follower::StreamFollower::default()),
@@ -4534,6 +4546,32 @@ async fn execute_run_subprocess(state: Arc<AppState>, run_id: RunId) {
     }
     drop(runs);
     state.scheduler_notify.notify_one();
+}
+
+/// The worker pool, when `FABRO_WORKER_RUNTIME=pull` asks the server to
+/// leave its runs' workers to worker agents. `FABRO_WORKER_LEASE_TTL_SECS`
+/// sets how long a lease survives without a heartbeat.
+fn pull_worker_pool(env_lookup: &EnvLookup) -> Option<Arc<WorkerPool>> {
+    match env_lookup(EnvVars::FABRO_WORKER_RUNTIME).as_deref() {
+        Some("pull") => {}
+        None | Some("" | "local") => return None,
+        Some(other) => {
+            tracing::warn!(
+                value = other,
+                "Unknown FABRO_WORKER_RUNTIME; running workers locally"
+            );
+            return None;
+        }
+    }
+    let ttl = env_lookup(EnvVars::FABRO_WORKER_LEASE_TTL_SECS)
+        .and_then(|secs| secs.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map_or(DEFAULT_LEASE_TTL, std::time::Duration::from_secs);
+    tracing::info!(
+        lease_ttl_secs = ttl.as_secs(),
+        "Runs' workers run on worker agents (pull)"
+    );
+    Some(WorkerPool::new(ttl))
 }
 
 /// Background task that promotes runnable runs when capacity is available.

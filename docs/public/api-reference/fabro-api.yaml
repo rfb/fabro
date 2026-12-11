@@ -3231,6 +3231,152 @@ paths:
   # under `meta.owner`, and `petri_record_conflict` carries the refused
   # position under `meta.log` and `meta.seq`.
 
+  /api/v1/worker-pool/acquire:
+    post:
+      operationId: acquireWorkerRun
+      tags: [Run Internals]
+      summary: Acquire Worker Run
+      description: |
+        A worker agent takes the oldest run offered to the server's worker
+        pool, waiting up to `wait_secs` (at most 25) for one. Taking a run
+        makes its offer a lease held by the agent: the agent starts the run's
+        worker with the returned worker token, renews the lease with
+        heartbeats, and reports the worker's exit. Only on a server started
+        with `FABRO_WORKER_RUNTIME=pull`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WorkerAcquireRequest"
+      responses:
+        "200":
+          description: A run for the agent, or none when no run was offered within the wait
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkerAcquireResponse"
+        "409":
+          description: The server runs its workers itself
+          headers:
+            x-request-id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/worker-pool/leases/{id}/heartbeat:
+    post:
+      operationId: heartbeatWorkerLease
+      tags: [Run Internals]
+      summary: Heartbeat Worker Lease
+      description: |
+        Renews a worker lease. A lease with no heartbeat for its time to live
+        ends, and the server treats the run's worker as lost. `stop` asks the
+        agent to stop the worker.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Worker lease ID
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Lease renewed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkerHeartbeatResponse"
+        "404":
+          description: The lease ended or expired; the agent must stop the worker
+          headers:
+            x-request-id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/worker-pool/leases/{id}/exit:
+    post:
+      operationId: reportWorkerExit
+      tags: [Run Internals]
+      summary: Report Worker Exit
+      description: Ends a worker lease with the worker's exit status.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Worker lease ID
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WorkerExitRequest"
+      responses:
+        "204":
+          description: Lease ended
+        "404":
+          description: The lease had already ended or expired
+          headers:
+            x-request-id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/runs/{id}/worker-secrets:
+    get:
+      operationId: readWorkerSecrets
+      tags: [Run Internals]
+      summary: Read Worker Secrets
+      description: |
+        The server's secrets for a run's worker that cannot open the server's
+        storage: a worker run by a worker agent. Worker token only.
+      parameters:
+        - $ref: "#/components/parameters/RunId"
+      responses:
+        "200":
+          description: The secrets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkerSecretsResponse"
+
+  /api/v1/runs/{id}/github-token:
+    post:
+      operationId: mintWorkerGithubToken
+      tags: [Run Internals]
+      summary: Mint Worker GitHub Token
+      description: |
+        A GitHub App installation token for a run's remote worker, minted by
+        the server so the App's private key never leaves it. Refused unless
+        the run's worker lease is live, the repositories are the run's target
+        and declared additional repositories, and the permissions are within
+        `contents: write`, `pull_requests: write` and the run's declared GitHub
+        permissions. Tokens are revoked when the lease ends. Worker token only.
+      parameters:
+        - $ref: "#/components/parameters/RunId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WorkerGithubTokenRequest"
+      responses:
+        "200":
+          description: The token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkerGithubTokenResponse"
+
   /api/v1/runs/{id}/petri/open:
     post:
       operationId: openPetriRun
@@ -11039,6 +11185,106 @@ components:
         - write
         - read
 
+    WorkerAcquireRequest:
+      type: object
+      required: [agent]
+      properties:
+        agent:
+          type: string
+          description: The worker agent's name, for logs
+        wait_secs:
+          type: integer
+          format: uint64
+          minimum: 0
+          description: How long to wait for a run (default 20, at most 25)
+    WorkerAcquireResponse:
+      type: object
+      properties:
+        assignment:
+          description: The run taken; absent or null when none was offered in time
+          oneOf:
+            - $ref: "#/components/schemas/WorkerAssignment"
+            - type: "null"
+    WorkerAssignment:
+      type: object
+      required: [lease_id, run_id, mode, worker_token, heartbeat_interval_secs]
+      properties:
+        lease_id:
+          type: string
+        run_id:
+          type: string
+        mode:
+          type: string
+          description: "`start` or `resume`"
+        worker_token:
+          type: string
+        heartbeat_interval_secs:
+          type: integer
+          format: uint64
+          minimum: 0
+    WorkerHeartbeatResponse:
+      type: object
+      required: [stop]
+      properties:
+        stop:
+          type: boolean
+    WorkerExitRequest:
+      type: object
+      required: [detail]
+      properties:
+        code:
+          type: integer
+          format: int32
+          nullable: true
+        detail:
+          type: string
+    WorkerSecretsResponse:
+      type: object
+      required: [entries, github]
+      properties:
+        entries:
+          type: object
+          additionalProperties: true
+        github:
+          description: >-
+            The server's GitHub integration, which a worker resolves its
+            GitHub credentials from. A local worker reads it from the server's
+            settings.
+          type: object
+          required: [strategy]
+          properties:
+            strategy:
+              type: string
+              enum: [token, app]
+            app_id:
+              type: string
+              nullable: true
+            slug:
+              type: string
+              nullable: true
+    WorkerGithubTokenRequest:
+      type: object
+      required: [owner, repositories, permissions]
+      properties:
+        owner:
+          type: string
+        repositories:
+          type: array
+          items:
+            type: string
+        permissions:
+          type: object
+          additionalProperties:
+            type: string
+    WorkerGithubTokenResponse:
+      type: object
+      required: [token, expires_at]
+      properties:
+        token:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
     PetriOpenRequest:
       description: An open of a Petri run for a worker.
       type: object

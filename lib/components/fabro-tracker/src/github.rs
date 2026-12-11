@@ -80,6 +80,18 @@ impl GitHubTracker {
             }
             GitHubCredentials::Pat(token) => Ok(token.clone()),
             GitHubCredentials::Installation(token) => token.valid_token().map(str::to_owned),
+            GitHubCredentials::Broker(broker) => broker
+                .mint(
+                    &self.owner,
+                    std::slice::from_ref(&self.repo),
+                    serde_json::json!({
+                        "issues": "write",
+                        "organization_projects": "write",
+                    }),
+                )
+                .await
+                .map(|token| token.token)
+                .context("minting a GitHub installation token through the broker"),
         }
     }
 
@@ -1213,8 +1225,8 @@ mod tests {
             })
             .await;
 
-        // Request in A, B order — should get back in A, B order despite page returning
-        // B, A
+        // Request in A, B order — should get back in A, B order despite page
+        // returning B, A
         let issues = tracker.fetch_issues_by_ids(&["I_a", "I_b"]).await.unwrap();
 
         assert_eq!(issues.len(), 2);

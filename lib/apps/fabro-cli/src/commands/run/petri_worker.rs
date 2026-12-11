@@ -117,7 +117,7 @@ pub(super) struct PetriWorker<'a> {
     pub(super) target:       ServerTarget,
     pub(super) client:       Client,
     pub(super) run_state:    RunProjection,
-    pub(super) storage_dir:  &'a Path,
+    pub(super) storage_dir:  Option<&'a Path>,
     pub(super) run_dir:      PathBuf,
     pub(super) mode:         RunWorkerMode,
     /// The Fabro home the server named; `None` falls back to Petri's own
@@ -174,7 +174,12 @@ pub(super) async fn execute(worker: PetriWorker<'_>) -> Result<()> {
     let petri_interviewer = FabroInterviewer::new(interviewer, approval);
     let observers = vec![petri_interviewer.observer()];
 
-    let vault = runner::load_worker_vault(worker.storage_dir).await?;
+    let (vault, server_github) = if let Some(storage_dir) = worker.storage_dir {
+        (runner::load_worker_vault(storage_dir).await?, None)
+    } else {
+        let (vault, github) = runner::fetch_worker_vault(&worker.client, &run_id).await?;
+        (vault, Some(github))
+    };
     let secrets = VaultSecrets::from_vault(&*vault.read().await);
     let run_tools = run_tool_services(&worker);
     let catalog =
@@ -214,7 +219,18 @@ pub(super) async fn execute(worker: PetriWorker<'_>) -> Result<()> {
     // A GitHub target is fetched into its sandbox with a read-only token and
     // published with a push token, each from a token source over the
     // server's credentials that the run keeps for its whole life.
-    let github = match publish::github_credentials(&*vault.read().await) {
+    let broker: Option<Arc<dyn fabro_github::InstallationTokenBroker>> =
+        server_github.as_ref().map(|_| {
+            Arc::new(publish::ServerTokenBroker {
+                client: worker.client.clone_for_reuse(),
+                run_id,
+            }) as Arc<dyn fabro_github::InstallationTokenBroker>
+        });
+    let github = match publish::github_credentials(
+        &*vault.read().await,
+        server_github.as_ref(),
+        broker,
+    ) {
         Ok(credentials) => credentials,
         Err(err) => {
             warn!(run_id = %run_id, error = %err, "GitHub credentials are unavailable to the worker");

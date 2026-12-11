@@ -197,6 +197,39 @@ impl InstallationTokenMinter for AppTokenMinter {
     }
 }
 
+/// Minter that asks an [`InstallationTokenBroker`](crate::InstallationTokenBroker)
+/// for each token: the App's key stays with the broker.
+struct BrokerTokenMinter {
+    broker: Arc<dyn crate::InstallationTokenBroker>,
+    scope:  AppTokenScope,
+}
+
+#[async_trait::async_trait]
+impl InstallationTokenMinter for BrokerTokenMinter {
+    async fn mint(&self) -> anyhow::Result<InstallationToken> {
+        match &self.scope {
+            AppTokenScope::Repository {
+                owner,
+                repo,
+                permissions,
+            } => {
+                self.broker
+                    .mint(owner, std::slice::from_ref(repo), permissions.clone())
+                    .await
+            }
+            AppTokenScope::Access(access) => {
+                self.broker
+                    .mint(
+                        access.owner(),
+                        &access.repository_names(),
+                        access.permissions_json()?,
+                    )
+                    .await
+            }
+        }
+    }
+}
+
 /// A minted token plus the metadata the cache tracks for it.
 struct CachedToken {
     token:      InstallationToken,
@@ -323,6 +356,13 @@ impl InstallationTokenSource {
                     cache:  Mutex::new(None),
                 }
             }
+            GitHubCredentials::Broker(broker) => SourceState::App {
+                minter: Box::new(BrokerTokenMinter {
+                    broker: Arc::clone(broker),
+                    scope,
+                }),
+                cache:  Mutex::new(None),
+            },
         };
         Ok(Arc::new(Self {
             repo: repo_display,

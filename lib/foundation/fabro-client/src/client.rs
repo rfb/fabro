@@ -35,6 +35,16 @@ use crate::session::OAuthSession;
 use crate::target::ServerTarget;
 use crate::{AuthEntry, OAuthEntry, StoredSubject, sse};
 
+/// A run a worker agent took from the server's worker pool.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WorkerAssignment {
+    pub lease_id:                String,
+    pub run_id:                  String,
+    pub mode:                    String,
+    pub worker_token:            String,
+    pub heartbeat_interval_secs: u64,
+}
+
 const DEFAULT_CONTROL_PLANE_REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
 const DEFAULT_HEALTH_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1913,6 +1923,146 @@ impl Client {
         }
     }
 
+    // ── The worker pool, as a worker agent reaches it ────────────────────
+    //
+    // A server started with `FABRO_WORKER_RUNTIME=pull` offers its runs'
+    // launches to worker agents. These calls use the agent's operator
+    // credential, except `read_worker_secrets`, which the run's worker makes
+    // with its worker token.
+
+    /// Take a run from the server's worker pool, waiting up to `wait_secs`
+    /// for one. `None` when none was offered in time.
+    pub async fn acquire_worker_run(
+        &self,
+        agent: &str,
+        wait_secs: u64,
+    ) -> Result<Option<WorkerAssignment>> {
+        let url = format!("{}/api/v1/worker-pool/acquire", self.base_url());
+        let body = serde_json::json!({ "agent": agent, "wait_secs": wait_secs });
+        let response = self
+            .send_http(|http_client| {
+                let url = url.clone();
+                let body = body.clone();
+                async move { http_client.post(url).json(&body).send().await }
+            })
+            .await?;
+        #[derive(Deserialize)]
+        struct Acquired {
+            assignment: Option<WorkerAssignment>,
+        }
+        response
+            .json::<Acquired>()
+            .await
+            .map(|acquired| acquired.assignment)
+            .context("server returned an invalid worker assignment")
+    }
+
+    /// Renew a worker lease: `Some(stop)` when it is live (`stop` asks for
+    /// the worker to be stopped), `None` when it has ended.
+    pub async fn heartbeat_worker_lease(&self, lease_id: &str) -> Result<Option<bool>> {
+        let url = format!(
+            "{}/api/v1/worker-pool/leases/{lease_id}/heartbeat",
+            self.base_url()
+        );
+        let response = self
+            .send_http_response(|http_client| {
+                let url = url.clone();
+                async move { http_client.post(url).send().await }
+            })
+            .await?;
+        match response {
+            Ok(response) => {
+                #[derive(Deserialize)]
+                struct Heartbeat {
+                    stop: bool,
+                }
+                let beat = response
+                    .json::<Heartbeat>()
+                    .await
+                    .context("server returned an invalid heartbeat reply")?;
+                Ok(Some(beat.stop))
+            }
+            Err(failure) if failure.status == fabro_http::StatusCode::NOT_FOUND => Ok(None),
+            Err(failure) => Err(raw_response_failure_error(&failure)),
+        }
+    }
+
+    /// End a worker lease with the worker's exit status.
+    pub async fn report_worker_exit(
+        &self,
+        lease_id: &str,
+        code: Option<i32>,
+        detail: &str,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/api/v1/worker-pool/leases/{lease_id}/exit",
+            self.base_url()
+        );
+        let body = serde_json::json!({ "code": code, "detail": detail });
+        self.send_http(|http_client| {
+            let url = url.clone();
+            let body = body.clone();
+            async move { http_client.post(url).json(&body).send().await }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// The server's secrets and the settings a worker needs with them, for a
+    /// run's worker that cannot open the server's storage. Needs the run's
+    /// worker token. `T` is the response body.
+    pub async fn read_worker_secrets<T: serde::de::DeserializeOwned>(
+        &self,
+        run_id: &RunId,
+    ) -> Result<T> {
+        let url = format!("{}/api/v1/runs/{run_id}/worker-secrets", self.base_url());
+        let response = self
+            .send_http(|http_client| {
+                let url = url.clone();
+                async move { http_client.get(url).send().await }
+            })
+            .await?;
+        response
+            .json::<T>()
+            .await
+            .context("server returned invalid worker secrets")
+    }
+
+    /// A GitHub App installation token the server mints for this run's
+    /// worker, scoped to `repositories` within `owner` and `permissions`.
+    /// Needs the run's worker token. Returns the token and its expiry.
+    pub async fn mint_worker_github_token(
+        &self,
+        run_id: &RunId,
+        owner: &str,
+        repositories: &[String],
+        permissions: serde_json::Value,
+    ) -> Result<(String, chrono::DateTime<chrono::Utc>)> {
+        let url = format!("{}/api/v1/runs/{run_id}/github-token", self.base_url());
+        let body = serde_json::json!({
+            "owner": owner,
+            "repositories": repositories,
+            "permissions": permissions,
+        });
+        let response = self
+            .send_http(|http_client| {
+                let url = url.clone();
+                let body = body.clone();
+                async move { http_client.post(url).json(&body).send().await }
+            })
+            .await?;
+        #[derive(Deserialize)]
+        struct Minted {
+            token:      String,
+            expires_at: chrono::DateTime<chrono::Utc>,
+        }
+        let minted = response
+            .json::<Minted>()
+            .await
+            .context("server returned an invalid GitHub token")?;
+        Ok((minted.token, minted.expires_at))
+    }
+
     // ── The Petri run store, as a worker reaches it ──────────────────────
     //
     // Each method is one request and answers with the server's reply as it
@@ -3044,7 +3194,8 @@ mod tests {
         let target = ServerTarget::http_url(server.base_url()).unwrap();
 
         // A sibling process rotated the store a while ago, and that token has
-        // since expired too. Adopting it would 401 on the caller's single retry.
+        // since expired too. Adopting it would 401 on the caller's single
+        // retry.
         let mut stored = oauth_entry("octocat");
         stored.access_token = "access-stale".to_string();
         stored.access_token_expires_at = chrono::Utc::now() - ChronoDuration::minutes(1);

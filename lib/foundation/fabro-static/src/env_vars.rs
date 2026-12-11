@@ -48,6 +48,12 @@ impl EnvVars {
     pub const FABRO_VERBOSE: &'static str = "FABRO_VERBOSE";
     pub const FABRO_WEB_URL: &'static str = "FABRO_WEB_URL";
     pub const FABRO_WORKER_TOKEN: &'static str = "FABRO_WORKER_TOKEN";
+    /// `pull` makes the server leave its runs' workers to worker agents
+    /// (`fabro worker-agent`) instead of starting them itself.
+    pub const FABRO_WORKER_RUNTIME: &'static str = "FABRO_WORKER_RUNTIME";
+    /// Seconds a worker agent's lease on a run survives without a
+    /// heartbeat, under `FABRO_WORKER_RUNTIME=pull` (default 30).
+    pub const FABRO_WORKER_LEASE_TTL_SECS: &'static str = "FABRO_WORKER_LEASE_TTL_SECS";
 
     // Petri's sandbox settings: dev mode for unpinned third-party plugins,
     // how a remote Docker daemon's containers reach this machine, and the
@@ -244,6 +250,8 @@ mod tests {
             EnvVars::FABRO_VERBOSE,
             EnvVars::FABRO_WEB_URL,
             EnvVars::FABRO_WORKER_TOKEN,
+            EnvVars::FABRO_WORKER_RUNTIME,
+            EnvVars::FABRO_WORKER_LEASE_TTL_SECS,
             EnvVars::PETRI_SANDBOX_PLUGIN_DEV,
             EnvVars::PETRI_SANDBOX_DOCKER_HOST_ADDRESS,
             EnvVars::PETRI_SANDBOX_ACTION_HOST_IMAGE,

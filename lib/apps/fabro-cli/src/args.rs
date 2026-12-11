@@ -1095,9 +1095,11 @@ pub(crate) struct RunWorkerArgs {
     #[arg(long)]
     pub(crate) server: String,
 
-    /// Fabro storage directory for loading worker-visible secrets
+    /// Fabro storage directory for loading worker-visible secrets. Absent
+    /// for a worker a worker agent runs on another machine: it reads its
+    /// secrets from the server with its worker token.
     #[arg(long, hide = true)]
-    pub(crate) storage_dir: PathBuf,
+    pub(crate) storage_dir: Option<PathBuf>,
 
     /// Run scratch directory
     #[arg(long)]
@@ -1472,6 +1474,10 @@ pub(crate) enum Commands {
     Parent(ParentNamespace),
     /// Manage server-owned secrets
     Secret(SecretNamespace),
+    /// Run the workers of a server that leaves them to worker agents
+    /// (`FABRO_WORKER_RUNTIME=pull`)
+    #[command(name = "worker-agent", hide = true)]
+    WorkerAgent(WorkerAgentArgs),
     /// Manage server-owned variables
     Variable(VariableNamespace),
     /// Inspect effective settings
@@ -1531,6 +1537,7 @@ impl Commands {
                 ArtifactCommand::List(_) => "artifact list",
                 ArtifactCommand::Cp(_) => "artifact cp",
             },
+            Self::WorkerAgent(_) => "worker-agent",
             Self::Dump(_) => "dump",
             Self::Exec(_) => "exec",
             Self::RunCmd(cmd) => cmd.name(),
@@ -1675,6 +1682,24 @@ pub(crate) enum ArtifactCommand {
     List(ArtifactListArgs),
     /// Copy artifacts from a workflow run
     Cp(ArtifactCpArgs),
+}
+
+#[derive(Args)]
+pub(crate) struct WorkerAgentArgs {
+    #[command(flatten)]
+    pub(crate) target: ServerTargetArgs,
+
+    /// This agent's name in the server's logs (default: the hostname)
+    #[arg(long)]
+    pub(crate) name: Option<String>,
+
+    /// Directory for this agent's runs: their scratch and worker logs
+    #[arg(long)]
+    pub(crate) dir: PathBuf,
+
+    /// The most runs this agent works on at once
+    #[arg(long, default_value_t = 1)]
+    pub(crate) capacity: usize,
 }
 
 #[derive(Args)]

@@ -31,6 +31,7 @@ pub(in crate::server) mod system;
 mod usage;
 mod variables;
 mod worker_control;
+mod worker_pool;
 mod workflow_versions;
 
 pub(super) use system::{health, openapi_spec};
@@ -224,6 +225,7 @@ pub(super) fn real_routes() -> Router<Arc<AppState>> {
         .merge(secrets::routes())
         .merge(variables::routes())
         .merge(worker_control::routes())
+        .merge(worker_pool::routes())
         .merge(workflow_versions::routes())
         .merge(sessions::routes())
         .merge(system::routes())

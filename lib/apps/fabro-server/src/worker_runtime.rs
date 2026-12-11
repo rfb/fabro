@@ -29,6 +29,9 @@ pub(crate) enum WorkerRef {
     /// child is the leader of its own process group with `pgid == pid`, so a
     /// single PID identifies both the process and its group.
     Local { pid: u32 },
+    /// A worker a worker agent runs on another machine, under a lease of
+    /// the server's worker pool (`crate::worker_pool`).
+    Pull { lease_id: String },
 }
 
 impl WorkerRef {
@@ -164,7 +167,9 @@ impl WorkerRuntime for LocalWorkerRuntime {
     }
 
     async fn request_stop(&self, worker_ref: &WorkerRef) {
-        let WorkerRef::Local { pid } = worker_ref;
+        let WorkerRef::Local { pid } = worker_ref else {
+            return;
+        };
         #[cfg(unix)]
         fabro_proc::sigterm_process_group(*pid);
         #[cfg(not(unix))]
@@ -172,7 +177,9 @@ impl WorkerRuntime for LocalWorkerRuntime {
     }
 
     async fn force_stop(&self, worker_ref: &WorkerRef) {
-        let WorkerRef::Local { pid } = worker_ref;
+        let WorkerRef::Local { pid } = worker_ref else {
+            return;
+        };
         #[cfg(unix)]
         fabro_proc::sigkill_process_group(*pid);
         #[cfg(not(unix))]
@@ -180,7 +187,9 @@ impl WorkerRuntime for LocalWorkerRuntime {
     }
 
     async fn is_alive(&self, worker_ref: &WorkerRef) -> bool {
-        let WorkerRef::Local { pid } = worker_ref;
+        let WorkerRef::Local { pid } = worker_ref else {
+            return false;
+        };
         #[cfg(unix)]
         {
             fabro_proc::process_group_alive(*pid)

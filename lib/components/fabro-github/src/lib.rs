@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{Context as _, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -255,13 +257,31 @@ pub enum GitHubCredentials {
     App(GitHubAppCredentials),
     Pat(String),
     Installation(InstallationToken),
+    /// A GitHub App's installation tokens, minted by someone who holds the
+    /// App's key (a worker's server) and scoped as that party allows. The
+    /// holder of these credentials never holds the key.
+    Broker(Arc<dyn InstallationTokenBroker>),
+}
+
+/// Mints installation tokens on behalf of a party that does not hold the
+/// GitHub App's private key: a remote worker asks its server.
+#[async_trait::async_trait]
+pub trait InstallationTokenBroker: Send + Sync + std::fmt::Debug {
+    /// One installation token for `repositories` (names within `owner`,
+    /// primary first) with `permissions`.
+    async fn mint(
+        &self,
+        owner: &str,
+        repositories: &[String],
+        permissions: serde_json::Value,
+    ) -> anyhow::Result<InstallationToken>;
 }
 
 impl GitHubCredentials {
     /// Whether resolving these credentials mints a new installation token.
     #[must_use]
     pub fn mints_installation_token(&self) -> bool {
-        matches!(self, Self::App(_))
+        matches!(self, Self::App(_) | Self::Broker(_))
     }
 
     pub fn from_env(app_id: Option<&str>) -> Result<Option<Self>, String> {
@@ -300,6 +320,10 @@ impl GitHubCredentials {
             }
             Self::Pat(token) => Ok(token.clone()),
             Self::Installation(token) => token.valid_token().map(str::to_owned),
+            Self::Broker(broker) => broker
+                .mint(owner, &[repo.to_string()], permissions)
+                .await
+                .map(|token| token.token),
         }
     }
 }
@@ -357,6 +381,7 @@ pub enum HttpMethod {
     Post,
     Put,
     Patch,
+    Delete,
 }
 
 /// A minimal HTTP response for testability.
@@ -406,6 +431,7 @@ impl HttpClient for fabro_http::HttpClient {
             HttpMethod::Post => self.post(url),
             HttpMethod::Put => self.put(url),
             HttpMethod::Patch => self.patch(url),
+            HttpMethod::Delete => self.delete(url),
         };
         for &(key, value) in headers {
             builder = builder.header(key, value);
@@ -490,6 +516,32 @@ pub fn sign_app_jwt(app_id: &str, private_key_pem: &str) -> anyhow::Result<Strin
     let jwt =
         encode(&Header::new(Algorithm::RS256), &claims, &key).context("Failed to sign JWT")?;
     Ok(jwt)
+}
+
+/// Revoke an installation token before it expires
+/// (`DELETE /installation/token`, authenticated with the token itself).
+///
+/// # Errors
+///
+/// Returns an error when the request fails or GitHub does not answer `204`.
+pub async fn revoke_installation_token(
+    client: &impl HttpClient,
+    base_url: &str,
+    token: &str,
+) -> anyhow::Result<()> {
+    let auth = format!("Bearer {token}");
+    let url = format!("{base_url}/installation/token");
+    let response = client
+        .request(HttpMethod::Delete, &url, &github_headers(&auth), None)
+        .await?;
+    if response.status == 204 {
+        Ok(())
+    } else {
+        bail!(
+            "revoking an installation token returned HTTP {}",
+            response.status
+        )
+    }
 }
 
 /// Standard GitHub API headers for authenticated requests.
@@ -1324,7 +1376,7 @@ pub async fn resolve_clone_credentials(
     let token = match ctx.creds {
         GitHubCredentials::Pat(token) => token.clone(),
         GitHubCredentials::Installation(token) => token.valid_token()?.to_string(),
-        GitHubCredentials::App(_) => {
+        GitHubCredentials::App(_) | GitHubCredentials::Broker(_) => {
             let client = ctx.http_client()?;
             mint_git_token(
                 &client,
@@ -1359,7 +1411,7 @@ pub async fn resolve_read_only_clone_credentials(
     let token = match ctx.creds {
         GitHubCredentials::Pat(token) => token.clone(),
         GitHubCredentials::Installation(token) => token.valid_token()?.to_string(),
-        GitHubCredentials::App(_) => {
+        GitHubCredentials::App(_) | GitHubCredentials::Broker(_) => {
             let client = ctx.http_client()?;
             mint_git_token(
                 &client,

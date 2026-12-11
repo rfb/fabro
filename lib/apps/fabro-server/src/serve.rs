@@ -282,7 +282,8 @@ async fn resolve_webhook_preconditions(
         Some(fabro_github::GitHubCredentials::App(github_app)) => github_app,
         Some(
             fabro_github::GitHubCredentials::Pat(_)
-            | fabro_github::GitHubCredentials::Installation(_),
+            | fabro_github::GitHubCredentials::Installation(_)
+            | fabro_github::GitHubCredentials::Broker(_),
         ) => {
             return WebhookPreconditions::Skip(
                 "GitHub webhooks require GitHub App credentials".to_string(),

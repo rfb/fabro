@@ -45,6 +45,8 @@ use fabro_workflow::pull_request::{self, AutoMergeOptions, OpenPullRequestReques
 use tokio::time;
 use tracing::warn;
 
+use super::runner::ServerGithubSettings;
+
 /// How long one push to the repository may take.
 const PUSH_TIMEOUT: Duration = Duration::from_mins(5);
 /// Attempts at the push, all with the one token resolved for it: a freshly
@@ -53,13 +55,31 @@ const PUSH_ATTEMPTS: u32 = 3;
 const PUSH_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// The server's GitHub credentials as the worker reaches them, or `None`
-/// when none are configured.
-pub(super) fn github_credentials(vault: &Vault) -> Result<Option<GitHubCredentials>> {
-    let settings = ServerSettingsBuilder::load_default().context("loading the server settings")?;
-    let github = &settings.server.integrations.github;
-    match github.strategy {
+/// when none are configured. A worker with no server settings of its own
+/// (a worker agent's, on another machine) is handed the server's GitHub
+/// settings with its secrets.
+pub(super) fn github_credentials(
+    vault: &Vault,
+    server_github: Option<&ServerGithubSettings>,
+    broker: Option<Arc<dyn fabro_github::InstallationTokenBroker>>,
+) -> Result<Option<GitHubCredentials>> {
+    let (strategy, app_id, slug) = if let Some(github) = server_github {
+        (github.strategy, github.app_id.clone(), github.slug.clone())
+    } else {
+        let settings =
+            ServerSettingsBuilder::load_default().context("loading the server settings")?;
+        let github = &settings.server.integrations.github;
+        (github.strategy, github.app_id.clone(), github.slug.clone())
+    };
+    match strategy {
+        // A remote worker never holds the App's key: its server mints each
+        // token for it.
+        GithubIntegrationStrategy::App if server_github.is_some() => match broker {
+            Some(broker) => Ok(Some(GitHubCredentials::Broker(broker))),
+            None => Ok(None),
+        },
         GithubIntegrationStrategy::App => {
-            GitHubCredentials::from_env_with_slug(github.app_id.as_deref(), github.slug.as_deref())
+            GitHubCredentials::from_env_with_slug(app_id.as_deref(), slug.as_deref())
                 .map_err(anyhow::Error::msg)
         }
         GithubIntegrationStrategy::Token => {
@@ -73,6 +93,38 @@ pub(super) fn github_credentials(vault: &Vault) -> Result<Option<GitHubCredentia
             fabro_github::validate_static_github_token(token)?;
             Ok(Some(GitHubCredentials::Pat(token.to_string())))
         }
+    }
+}
+
+/// Installation tokens for a remote worker, minted by its server: the
+/// worker's credentials when the server uses a GitHub App.
+pub(super) struct ServerTokenBroker {
+    pub(super) client: fabro_client::Client,
+    pub(super) run_id: RunId,
+}
+
+impl std::fmt::Debug for ServerTokenBroker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerTokenBroker")
+            .field("run_id", &self.run_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl fabro_github::InstallationTokenBroker for ServerTokenBroker {
+    async fn mint(
+        &self,
+        owner: &str,
+        repositories: &[String],
+        permissions: serde_json::Value,
+    ) -> Result<fabro_github::InstallationToken> {
+        let (token, expires_at) = self
+            .client
+            .mint_worker_github_token(&self.run_id, owner, repositories, permissions)
+            .await
+            .context("asking the server for a GitHub token")?;
+        Ok(fabro_github::InstallationToken { token, expires_at })
     }
 }
 

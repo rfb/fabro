@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +18,8 @@ use fabro_manifest::SuppliedWorkflowVersionPackager;
 use fabro_petri::controls::RunControls;
 use fabro_tool::fabro_client::ClientBackend;
 use fabro_types::RunId;
-use fabro_vault::{SecretStore, Vault};
+use fabro_types::settings::server::GithubIntegrationStrategy;
+use fabro_vault::{SecretEntry, SecretStore, Vault};
 use fabro_workflow::services::FabroRunToolServices;
 use futures::{SinkExt, StreamExt};
 use jsonwebtoken::dangerous::insecure_decode;
@@ -61,7 +62,7 @@ pub(super) enum WorkerTitlePhase {
 pub(crate) async fn execute(
     run_id: RunId,
     server: String,
-    storage_dir: PathBuf,
+    storage_dir: Option<PathBuf>,
     run_dir: PathBuf,
     mode: RunWorkerMode,
     fabro_home: Option<PathBuf>,
@@ -92,7 +93,7 @@ pub(crate) async fn execute(
         target,
         client,
         run_state,
-        storage_dir: &storage_dir,
+        storage_dir: storage_dir.as_deref(),
         run_dir,
         mode,
         fabro_home,
@@ -133,8 +134,8 @@ struct WorkerTokenScopeClaim {
 }
 
 pub(super) fn fabro_run_tools_enabled_from_worker_token(worker_token: &str) -> bool {
-    // Local tool registration only. The server validates the token signature and
-    // scopes.
+    // Local tool registration only. The server validates the token signature
+    // and scopes.
     insecure_decode::<WorkerTokenScopeClaim>(worker_token)
         .is_ok_and(|token| worker_scope_has_run_tools(&token.claims.scope))
 }
@@ -166,6 +167,38 @@ pub(super) fn build_fabro_run_tool_services(
         backend: Arc::new(backend),
         current_run_id,
     })
+}
+
+/// The server's GitHub integration, as the server hands it to a worker with
+/// no server settings of its own.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(super) struct ServerGithubSettings {
+    pub(super) strategy: GithubIntegrationStrategy,
+    pub(super) app_id:   Option<String>,
+    pub(super) slug:     Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct WorkerSecrets {
+    entries: HashMap<String, SecretEntry>,
+    github:  ServerGithubSettings,
+}
+
+/// Load the worker's secret vault and the server's GitHub settings from the
+/// server, for a worker with no server storage or settings: one a worker
+/// agent runs on another machine.
+pub(super) async fn fetch_worker_vault(
+    client: &fabro_client::Client,
+    run_id: &RunId,
+) -> Result<(Arc<AsyncRwLock<Vault>>, ServerGithubSettings)> {
+    let secrets: WorkerSecrets = client
+        .read_worker_secrets(run_id)
+        .await
+        .context("failed to load worker secrets from the server")?;
+    Ok((
+        Arc::new(AsyncRwLock::new(Vault::from_entries(secrets.entries))),
+        secrets.github,
+    ))
 }
 
 /// Load the worker's secret vault from the run's storage root.
