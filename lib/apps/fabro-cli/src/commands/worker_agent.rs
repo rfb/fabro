@@ -12,15 +12,22 @@
 //! heartbeat with `stop`, the worker gets `SIGTERM`; when the lease is gone
 //! (the server lost patience with this machine, or force-stopped the run),
 //! the worker is killed, since its writes are already refused.
+//!
+//! A server that restarts offers its runs again in resume mode. A resume
+//! needs the workspace the run already has, which is on the machine that
+//! ran it, so the agent names the runs it has a directory for and is not
+//! working on now each time it asks for work, and the server hands each of
+//! them back to it.
 
 #![allow(
     clippy::print_stderr,
     reason = "A worker agent's progress lines on stderr are its operator-facing output."
 )]
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -38,6 +45,11 @@ use crate::command_context::CommandContext;
 const ACQUIRE_WAIT_SECS: u64 = 20;
 /// The pause after the server cannot be reached.
 const RETRY_PAUSE: Duration = Duration::from_secs(5);
+/// The most runs an agent names as resumable in one request: the newest.
+const MAX_RESUMABLE: usize = 200;
+
+/// The runs this agent's workers are on now.
+type ActiveRuns = Arc<Mutex<HashSet<String>>>;
 
 pub(crate) async fn execute(args: &WorkerAgentArgs, base_ctx: &CommandContext) -> Result<()> {
     let server = args
@@ -63,9 +75,14 @@ pub(crate) async fn execute(args: &WorkerAgentArgs, base_ctx: &CommandContext) -
         dir.display()
     );
 
+    let active: ActiveRuns = Arc::default();
     loop {
         let permit = Arc::clone(&slots).acquire_owned().await?;
-        match client.acquire_worker_run(&name, ACQUIRE_WAIT_SECS).await {
+        let resumable = resumable_runs(&dir, &active).await;
+        match client
+            .acquire_worker_run(&name, &resumable, ACQUIRE_WAIT_SECS)
+            .await
+        {
             Ok(Some(assignment)) => {
                 eprintln!(
                     "Worker agent {name}: took run {} ({}), lease {}",
@@ -78,7 +95,19 @@ pub(crate) async fn execute(args: &WorkerAgentArgs, base_ctx: &CommandContext) -
                     dir:    dir.clone(),
                     name:   name.clone(),
                 };
-                tokio::spawn(job.run(assignment, permit));
+                active
+                    .lock()
+                    .expect("active runs lock poisoned")
+                    .insert(assignment.run_id.clone());
+                let active = Arc::clone(&active);
+                tokio::spawn(async move {
+                    let run_id = assignment.run_id.clone();
+                    job.run(assignment, permit).await;
+                    active
+                        .lock()
+                        .expect("active runs lock poisoned")
+                        .remove(&run_id);
+                });
             }
             Ok(None) => drop(permit),
             Err(err) => {
@@ -209,6 +238,27 @@ fn worker_command(
     #[cfg(unix)]
     fabro_proc::pre_exec_setpgid(cmd.as_std_mut());
     cmd
+}
+
+/// The runs this agent has a directory for and no worker on: the ones it
+/// can resume, newest first (run ids sort by time).
+async fn resumable_runs(dir: &Path, active: &ActiveRuns) -> Vec<String> {
+    let mut names = Vec::new();
+    let Ok(mut entries) = fs::read_dir(dir.join("runs")).await else {
+        return names;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if let Ok(name) = entry.file_name().into_string() {
+            names.push(name);
+        }
+    }
+    {
+        let active = active.lock().expect("active runs lock poisoned");
+        names.retain(|name| !active.contains(name));
+    }
+    names.sort_unstable_by(|a, b| b.cmp(a));
+    names.truncate(MAX_RESUMABLE);
+    names
 }
 
 async fn hostname() -> String {

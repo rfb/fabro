@@ -25,6 +25,7 @@ const MAX_ACQUIRE_WAIT: Duration = Duration::from_secs(25);
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/worker-pool", get(list))
         .route("/worker-pool/acquire", post(acquire))
         .route("/worker-pool/leases/{id}/heartbeat", post(heartbeat))
         .route("/worker-pool/leases/{id}/exit", post(exit))
@@ -37,6 +38,10 @@ struct AcquireRequest {
     agent:     String,
     #[serde(default)]
     wait_secs: Option<u64>,
+    /// Runs this agent holds a directory for: a run offered in resume mode
+    /// goes to such an agent first, since its workspace is on that machine.
+    #[serde(default)]
+    resumable: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -95,6 +100,13 @@ fn lease_gone(id: &str) -> Response {
     ApiError::not_found(format!("No live worker lease {id}: it ended or expired.")).into_response()
 }
 
+async fn list(RequiredUser(_user): RequiredUser, State(state): State<Arc<AppState>>) -> Response {
+    let Some(pool) = state.worker_pool.as_ref() else {
+        return pull_mode_off();
+    };
+    Json(pool.snapshot()).into_response()
+}
+
 async fn acquire(
     RequiredUser(_user): RequiredUser,
     State(state): State<Arc<AppState>>,
@@ -108,7 +120,9 @@ async fn acquire(
             .into_response();
     }
     let wait = Duration::from_secs(request.wait_secs.unwrap_or(20)).min(MAX_ACQUIRE_WAIT);
-    let assignment = pool.acquire(&request.agent, wait).await;
+    let assignment = pool
+        .acquire(&request.agent, &request.resumable, wait)
+        .await;
     Json(AcquireResponse { assignment }).into_response()
 }
 

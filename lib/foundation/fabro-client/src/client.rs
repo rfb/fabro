@@ -1931,14 +1931,20 @@ impl Client {
     // with its worker token.
 
     /// Take a run from the server's worker pool, waiting up to `wait_secs`
-    /// for one. `None` when none was offered in time.
+    /// for one. `None` when none was offered in time. `resumable` names the
+    /// runs the agent holds a directory for, which it can resume.
     pub async fn acquire_worker_run(
         &self,
         agent: &str,
+        resumable: &[String],
         wait_secs: u64,
     ) -> Result<Option<WorkerAssignment>> {
         let url = format!("{}/api/v1/worker-pool/acquire", self.base_url());
-        let body = serde_json::json!({ "agent": agent, "wait_secs": wait_secs });
+        let body = serde_json::json!({
+            "agent": agent,
+            "wait_secs": wait_secs,
+            "resumable": resumable,
+        });
         let response = self
             .send_http(|http_client| {
                 let url = url.clone();

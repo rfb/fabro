@@ -21,8 +21,14 @@
 //! refused (`petri_stale_owner`). Its agent's next heartbeat gets `404` and
 //! it stops the worker.
 //!
-//! The pool is in memory: a server restart forgets offers and leases, like
-//! the local runtime forgets its child processes.
+//! The pool is in memory, and a server restart forgets its offers and
+//! leases, but not the runs: a pull-mode server leaves its runs in flight
+//! when it shuts down, and the next server offers each one again in resume
+//! mode, as after a crash. A resume needs the workspace the run already has,
+//! which lives on the machine of the agent that ran it, so each agent names
+//! the runs it holds a directory for when it asks for work (`resumable`),
+//! and a resume offer waits [`WorkerPool::resume_grace`] for that agent
+//! before any agent may take it.
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::{Pin, pin};
@@ -56,9 +62,35 @@ pub(crate) struct Assignment {
 }
 
 pub(crate) struct WorkerPool {
-    state:     Mutex<PoolState>,
-    offered:   Notify,
-    lease_ttl: Duration,
+    state:        Mutex<PoolState>,
+    offered:      Notify,
+    lease_ttl:    Duration,
+    /// How long a resume offer waits for the agent that holds the run's
+    /// workspace before any agent may take it.
+    resume_grace: Duration,
+}
+
+/// The pool as the API lists it: who runs what, and what waits.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PoolSnapshot {
+    pub(crate) leases: Vec<LeaseInfo>,
+    pub(crate) offers: Vec<OfferInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct LeaseInfo {
+    pub(crate) lease_id:  String,
+    pub(crate) run_id:    String,
+    pub(crate) agent:     String,
+    /// Seconds since the agent's last heartbeat.
+    pub(crate) idle_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct OfferInfo {
+    pub(crate) run_id:      String,
+    pub(crate) mode:        String,
+    pub(crate) queued_secs: u64,
 }
 
 #[derive(Default)]
@@ -72,6 +104,7 @@ struct Offer {
     run_id:       RunId,
     mode:         &'static str,
     worker_token: String,
+    queued_at:    Instant,
     exit:         oneshot::Sender<WorkerExit>,
 }
 
@@ -92,6 +125,7 @@ impl WorkerPool {
             state: Mutex::default(),
             offered: Notify::new(),
             lease_ttl,
+            resume_grace: lease_ttl * 2 + Duration::from_secs(30),
         });
         spawn_reaper(Arc::downgrade(&pool));
         pool
@@ -111,21 +145,29 @@ impl WorkerPool {
             run_id: spec.run_id,
             mode: spec.mode,
             worker_token: spec.worker_token,
+            queued_at: Instant::now(),
             exit,
         });
         self.offered.notify_waiters();
         (lease_id, wait)
     }
 
-    /// Take the oldest offer for `agent`, waiting up to `wait` for one.
-    pub(crate) async fn acquire(&self, agent: &str, wait: Duration) -> Option<Assignment> {
+    /// Take the oldest offer `agent` may take, waiting up to `wait` for one.
+    /// `resumable` names the runs the agent holds a directory for: a resume
+    /// offer goes to such an agent first.
+    pub(crate) async fn acquire(
+        &self,
+        agent: &str,
+        resumable: &[String],
+        wait: Duration,
+    ) -> Option<Assignment> {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             // Register for the next offer before looking, so an offer made
             // between the look and the wait is not missed.
             let mut notified = pin!(self.offered.notified());
             notified.as_mut().enable();
-            if let Some(assignment) = self.take(agent) {
+            if let Some(assignment) = self.take(agent, resumable) {
                 return Some(assignment);
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -134,9 +176,14 @@ impl WorkerPool {
         }
     }
 
-    fn take(&self, agent: &str) -> Option<Assignment> {
+    fn take(&self, agent: &str, resumable: &[String]) -> Option<Assignment> {
         let mut state = self.lock();
-        let offer = state.queue.pop_front()?;
+        let at = state.queue.iter().position(|offer| {
+            offer.mode != "resume"
+                || offer.queued_at.elapsed() >= self.resume_grace
+                || resumable.contains(&offer.run_id.to_string())
+        })?;
+        let offer = state.queue.remove(at)?;
         info!(run_id = %offer.run_id, lease_id = offer.lease_id, agent, "Worker agent took a run");
         let assignment = Assignment {
             lease_id:                offer.lease_id.clone(),
@@ -154,6 +201,32 @@ impl WorkerPool {
             github_tokens:  Vec::new(),
         });
         Some(assignment)
+    }
+
+    /// Who runs what, and what waits for an agent.
+    pub(crate) fn snapshot(&self) -> PoolSnapshot {
+        let state = self.lock();
+        let mut leases: Vec<LeaseInfo> = state
+            .leases
+            .iter()
+            .map(|(id, lease)| LeaseInfo {
+                lease_id:  id.clone(),
+                run_id:    lease.run_id.to_string(),
+                agent:     lease.agent.clone(),
+                idle_secs: lease.last_seen.elapsed().as_secs(),
+            })
+            .collect();
+        leases.sort_by(|a, b| a.lease_id.cmp(&b.lease_id));
+        let offers = state
+            .queue
+            .iter()
+            .map(|offer| OfferInfo {
+                run_id:      offer.run_id.to_string(),
+                mode:        offer.mode.to_string(),
+                queued_secs: offer.queued_at.elapsed().as_secs(),
+            })
+            .collect();
+        PoolSnapshot { leases, offers }
     }
 
     /// Renew a lease. `Some(stop)` says whether the server wants the worker
@@ -393,7 +466,7 @@ mod tests {
         let runtime = PullWorkerRuntime::new(Arc::clone(&pool));
         let run_id = RunId::new();
         let started = runtime.start(spec(run_id)).await.unwrap();
-        let assignment = pool.acquire("a1", Duration::from_secs(1)).await.unwrap();
+        let assignment = pool.acquire("a1", &[], Duration::from_secs(1)).await.unwrap();
         assert_eq!(assignment.run_id, run_id.to_string());
         assert_eq!(pool.heartbeat(&assignment.lease_id), Some(false));
         assert!(runtime.is_alive(&started.worker_ref).await);
@@ -407,13 +480,13 @@ mod tests {
     async fn acquire_waits_for_an_offer_and_times_out_without_one() {
         let pool = WorkerPool::new(Duration::from_secs(30));
         assert!(
-            pool.acquire("a1", Duration::from_millis(50))
+            pool.acquire("a1", &[], Duration::from_millis(50))
                 .await
                 .is_none()
         );
         let waiter = {
             let pool = Arc::clone(&pool);
-            tokio::spawn(async move { pool.acquire("a1", Duration::from_secs(5)).await })
+            tokio::spawn(async move { pool.acquire("a1", &[], Duration::from_secs(5)).await })
         };
         tokio::time::sleep(Duration::from_millis(50)).await;
         let _offer = pool.offer(spec(RunId::new()));
@@ -424,7 +497,7 @@ mod tests {
     async fn a_quiet_lease_expires_and_ends_the_wait_abnormally() {
         let pool = WorkerPool::new(Duration::from_millis(200));
         let (_, wait) = pool.offer(spec(RunId::new()));
-        let assignment = pool.acquire("a1", Duration::from_secs(1)).await.unwrap();
+        let assignment = pool.acquire("a1", &[], Duration::from_secs(1)).await.unwrap();
         let exit = tokio::time::timeout(Duration::from_secs(5), wait)
             .await
             .unwrap()
@@ -439,7 +512,7 @@ mod tests {
         let pool = WorkerPool::new(Duration::from_secs(30));
         let runtime = PullWorkerRuntime::new(Arc::clone(&pool));
         let leased = runtime.start(spec(RunId::new())).await.unwrap();
-        let assignment = pool.acquire("a1", Duration::from_secs(1)).await.unwrap();
+        let assignment = pool.acquire("a1", &[], Duration::from_secs(1)).await.unwrap();
         runtime.request_stop(&leased.worker_ref).await;
         assert_eq!(pool.heartbeat(&assignment.lease_id), Some(true));
 
@@ -447,5 +520,64 @@ mod tests {
         runtime.request_stop(&queued.worker_ref).await;
         let exit = queued.wait.await.unwrap();
         assert!(!exit.succeeded());
+    }
+
+    #[tokio::test]
+    async fn a_resume_offer_waits_for_the_agent_that_holds_the_run() {
+        let pool = WorkerPool::new(Duration::from_secs(30));
+        let run_id = RunId::new();
+        let mut resume = spec(run_id);
+        resume.mode = "resume";
+        let _resumed = pool.offer(resume);
+        let fresh_id = RunId::new();
+        let _fresh = pool.offer(spec(fresh_id));
+
+        // Another agent passes over the resume offer and takes the next one.
+        let other = pool
+            .acquire("other", &[], Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(other.run_id, fresh_id.to_string());
+        assert!(
+            pool.acquire("other", &[], Duration::from_millis(50))
+                .await
+                .is_none()
+        );
+        let snapshot = pool.snapshot();
+        assert_eq!(snapshot.offers.len(), 1);
+        assert_eq!(snapshot.leases[0].agent, "other");
+
+        // The agent that holds the run's directory takes it.
+        let holder = pool
+            .acquire("holder", &[run_id.to_string()], Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(holder.run_id, run_id.to_string());
+        assert_eq!(holder.mode, "resume");
+    }
+
+    #[tokio::test]
+    async fn a_resume_offer_nobody_holds_goes_to_any_agent_after_the_grace() {
+        // A 10 ms lease makes the grace 20 ms + 30 s; shorten it directly.
+        let pool = Arc::new(WorkerPool {
+            state:        Mutex::default(),
+            offered:      Notify::new(),
+            lease_ttl:    Duration::from_secs(30),
+            resume_grace: Duration::from_millis(100),
+        });
+        let mut resume = spec(RunId::new());
+        resume.mode = "resume";
+        let _offer = pool.offer(resume);
+        assert!(
+            pool.acquire("other", &[], Duration::from_millis(20))
+                .await
+                .is_none()
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            pool.acquire("other", &[], Duration::from_millis(20))
+                .await
+                .is_some()
+        );
     }
 }

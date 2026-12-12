@@ -3459,6 +3459,13 @@ async fn shutdown_active_workers_with_grace(
     poll_interval: Duration,
 ) -> anyhow::Result<usize> {
     state.begin_shutdown();
+    // Workers on worker agents outlive this server: their runs stay in
+    // flight, and the next server offers each one to its agent again in
+    // resume mode, as after a crash (`reconcile_incomplete_runs_on_startup`).
+    if state.worker_pool.is_some() {
+        info!("Pull mode: leaving runs in flight for the next server to resume");
+        return Ok(0);
+    }
     let workers = live_worker_processes(state.as_ref());
 
     join_all(
